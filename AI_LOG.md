@@ -6,3 +6,5 @@ Tracking what AI wrote, what was wrong or incomplete, and how it was fixed.
 |---|---|---|---|---|
 | 2026-12-21 | Initial scaffold (`1267b93`) | Cursor scaffolded TypeScript + Express + Vitest (`server/src/app.ts`, `index.ts`, `app.test.ts`, configs) | No `/api/health`, no env config, no DB schema, no client scaffold yet | Continuing systematically from Phase 1 in `PLAN.md` |
 | 2026-12-21 | Pre-phase docs | Created `CLAUDE.md`, `PLAN.md`, and `AI_LOG.md` aligned with `SPEC.md` and existing git history | None yet | Waiting for user approval before Phase 1 |
+| 2026-12-21 | Phase 1 (client scaffold) | Installed `@vitejs/plugin-react` alongside existing `vitest@2` | Peer dependency conflict: latest `@vitejs/plugin-react@6` required `vite@8`, while `vitest@2` used `vite@5` | Pinned `@vitejs/plugin-react@^4.3.4` to match `vite@5` cleanly |
+| 2026-12-21 | Phase 1 (client build) | Used `client/vite.config.ts` with `@tailwindcss/vite` | Root `package.json` is CJS so Vite failed loading ESM-only `@tailwindcss/vite` via `require` | Renamed to `client/vite.config.mts` using `fileURLToPath(import.meta.url)` |
