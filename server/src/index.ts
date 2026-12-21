@@ -1,33 +1,71 @@
+import http from "http";
 import { createApp } from "./app";
 import { InMemoryUserStore, PgUserStore } from "./auth/store";
 import { UserStore } from "./auth/types";
 import { loadConfig } from "./config";
 import { applySchema, createPool } from "./db/pool";
+import { computeScoreboard } from "./match/scoring";
+import { BallSimulator } from "./match/simulator";
+import { InMemoryMatchStore, PgMatchStore } from "./match/store";
+import { MatchStore } from "./match/types";
+import { MatchWsHub } from "./ws/hub";
 
 async function start() {
   const config = loadConfig();
   let userStore: UserStore;
+  let matchStore: MatchStore;
 
   if (config.databaseUrl) {
     const pool = createPool(config.databaseUrl);
     await applySchema(pool);
     userStore = new PgUserStore(pool);
+    matchStore = new PgMatchStore(pool);
     console.log("Connected to Postgres and ensured schema");
   } else {
-    console.warn("DATABASE_URL not set; using in-memory user store for local dev");
+    console.warn("DATABASE_URL not set; using in-memory stores for local dev");
     userStore = new InMemoryUserStore();
+    matchStore = new InMemoryMatchStore();
   }
+
+  let wsHub: MatchWsHub | null = null;
+  const simulator = new BallSimulator(matchStore, {
+    onBall: (ball, match) => {
+      matchStore
+        .getCycleBalls(match.id, match.currentCycle)
+        .then((cycleBalls) => {
+          const scoreboard = computeScoreboard(match, cycleBalls);
+          wsHub?.broadcastBall(match.id, ball, scoreboard);
+        })
+        .catch(() => {
+          wsHub?.broadcastBall(match.id, ball);
+        });
+    },
+  });
 
   const app = createApp({
     userStore,
+    matchStore,
+    simulator,
     jwtSecret: config.jwtSecret,
     jwtExpiresIn: config.jwtExpiresIn,
     adminEmail: config.adminEmail,
   });
 
-  app.listen(config.port, () => {
+  const server = http.createServer(app);
+  wsHub = new MatchWsHub(server, matchStore, "/ws");
+
+  server.listen(config.port, () => {
     console.log(`Krikbuzz Live listening on ${config.port}`);
+    // Drive always-live demo match every 2.5s (< 3s required by SPEC)
+    simulator.startLoop("demo", 2500);
   });
+
+  const shutdown = () => {
+    simulator.stopAll();
+    server.close(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }
 
 start().catch((err) => {
