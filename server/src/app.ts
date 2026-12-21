@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import express from "express";
 import { createAuthRouter } from "./auth/routes";
 import { InMemoryUserStore } from "./auth/store";
@@ -8,6 +10,7 @@ export interface AppDependencies {
   jwtSecret?: string;
   jwtExpiresIn?: string;
   adminEmail?: string;
+  clientDistPath?: string;
 }
 
 export function createApp(deps: AppDependencies = {}) {
@@ -33,6 +36,18 @@ export function createApp(deps: AppDependencies = {}) {
       adminEmail,
     })
   );
+
+  const clientDist = deps.clientDistPath ?? path.resolve(process.cwd(), "client/dist");
+  if (fs.existsSync(clientDist)) {
+    app.use(express.static(clientDist));
+    app.get("*", (req, res, next) => {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/ws")) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(clientDist, "index.html"));
+    });
+  }
 
   return app;
 }
