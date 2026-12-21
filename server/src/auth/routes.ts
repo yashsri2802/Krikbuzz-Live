@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { Router } from "express";
-import { hashPassword, signToken } from "./crypto";
+import { hashPassword, signToken, verifyPassword } from "./crypto";
 import { PublicUser, UserRole, UserStore } from "./types";
 
 export interface AuthRouterOptions {
@@ -74,6 +74,37 @@ export function createAuthRouter(options: AuthRouterOptions): Router {
         return;
       }
       console.error("Signup error:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  router.post("/login", async (req, res) => {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (!email || !password) {
+      res.status(400).json({ error: "Email and password are required" });
+      return;
+    }
+
+    try {
+      const existing = await userStore.findByEmail(email);
+      if (!existing) {
+        res.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+
+      const valid = await verifyPassword(password, existing.passwordHash);
+      if (!valid) {
+        res.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+
+      const user = toPublicUser(existing);
+      const token = signToken(user, jwtSecret, jwtExpiresIn);
+      res.json({ token, user });
+    } catch (err) {
+      console.error("Login error:", err);
       res.status(500).json({ error: "Internal server error" });
     }
   });
