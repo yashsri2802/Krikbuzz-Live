@@ -76,7 +76,16 @@ interface ChatMessage {
   createdAt: string;
 }
 
-type Tab = "feed" | "predict" | "leaderboard" | "chat";
+interface InningsSummary {
+  matchId: string;
+  cycle: number;
+  innings: 1 | 2;
+  summary: string;
+  highlights: [string, string, string];
+  createdAt: string;
+}
+
+type Tab = "feed" | "predict" | "leaderboard" | "chat" | "ask";
 type Bucket = "0-5" | "6-10" | "11+";
 
 function ballBadge(ball: BallRecord): { label: string; className: string } {
@@ -132,6 +141,12 @@ export default function App() {
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatSending, setChatSending] = useState(false);
 
+  const [summary, setSummary] = useState<InningsSummary | null>(null);
+  const [askQuestion, setAskQuestion] = useState("");
+  const [askAnswer, setAskAnswer] = useState<{ answer: string; refused: boolean } | null>(null);
+  const [askLoading, setAskLoading] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+
   const lastSeqRef = useRef(0);
   const seenSeqsRef = useRef<Set<number>>(new Set());
 
@@ -163,10 +178,11 @@ export default function App() {
             : demo.scoreboard.innings1.currentOver;
         setPredOver(Math.min(demo.oversPerInnings, activeOv + 1));
 
-        const [ballsRes, lbRes, chatRes] = await Promise.all([
+        const [ballsRes, lbRes, chatRes, sumRes] = await Promise.all([
           fetch(`/api/matches/${demo.id}/balls?since=0`),
           fetch(`/api/matches/${demo.id}/leaderboard`),
           fetch(`/api/matches/${demo.id}/chat`),
+          fetch(`/api/matches/${demo.id}/summary`),
         ]);
 
         if (ballsRes.ok) {
@@ -185,6 +201,10 @@ export default function App() {
         if (chatRes.ok && active) {
           const chatData = await chatRes.json();
           setChatMessages(chatData.messages ?? []);
+        }
+        if (sumRes.ok && active) {
+          const sumData = await sumRes.json();
+          if (sumData.summary) setSummary(sumData.summary);
         }
 
         connectWs(demo.id);
@@ -222,6 +242,14 @@ export default function App() {
             );
           } else if (msg.type === "leaderboard" && Array.isArray(msg.leaderboard)) {
             setLeaderboard(msg.leaderboard);
+          } else if (msg.type === "commentary" && typeof msg.seq === "number") {
+            setBalls((prev) =>
+              prev.map((b) =>
+                b.seq === msg.seq ? { ...b, commentary: msg.commentary } : b
+              )
+            );
+          } else if (msg.type === "summary" && msg.summary) {
+            setSummary(msg.summary);
           }
         } catch {
           // ignore malformed messages
@@ -363,6 +391,35 @@ export default function App() {
     } finally {
       setChatSending(false);
     }
+  }
+
+  async function submitAsk(q: string) {
+    if (!match || !q.trim()) return;
+    setAskLoading(true);
+    setAskError(null);
+    setAskQuestion(q);
+    try {
+      const res = await fetch(`/api/matches/${match.id}/ask`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: q.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAskError(data.error ?? `Request failed (${res.status})`);
+        return;
+      }
+      setAskAnswer({ answer: data.answer, refused: Boolean(data.refused) });
+    } catch {
+      setAskError("Network error. Try again.");
+    } finally {
+      setAskLoading(false);
+    }
+  }
+
+  function handleAskSubmit(e: FormEvent) {
+    e.preventDefault();
+    void submitAsk(askQuestion);
   }
 
   const activeInnings =
@@ -571,11 +628,31 @@ export default function App() {
           )}
         </section>
 
+        {/* Innings Summary Banner */}
+        {summary && (
+          <section
+            aria-label="Innings summary"
+            className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                Innings {summary.innings} Summary · Cycle {summary.cycle}
+              </h3>
+            </div>
+            <p className="mt-1 text-sm text-slate-200">{summary.summary}</p>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-slate-300">
+              {summary.highlights.map((h, i) => (
+                <li key={i}>{h}</li>
+              ))}
+            </ul>
+          </section>
+        )}
+
         {/* Navigation Tabs */}
         <nav
           role="tablist"
           aria-label="Match sections"
-          className="grid grid-cols-4 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1"
+          className="grid grid-cols-5 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1"
         >
           {(
             [
@@ -583,6 +660,7 @@ export default function App() {
               ["predict", "Predict"],
               ["leaderboard", "Ranks"],
               ["chat", "Chat"],
+              ["ask", "Ask AI"],
             ] as Array<[Tab, string]>
           ).map(([id, label]) => (
             <button
@@ -815,6 +893,73 @@ export default function App() {
                 Send
               </button>
             </form>
+          </section>
+        )}
+
+        {/* Ask the Match Tab */}
+        {tab === "ask" && (
+          <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-300">
+              Ask the Match
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Answers are grounded strictly in live database stats. Out-of-scope questions are refused.
+            </p>
+
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {[
+                "Who is the top scorer?",
+                "What is the run rate?",
+                "Who is the top bowler?",
+                "How many boundaries?",
+              ].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => void submitAsk(q)}
+                  className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1 text-xs text-slate-300 hover:border-emerald-500 hover:text-emerald-300"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleAskSubmit} className="mt-4 flex gap-2">
+              <input
+                type="text"
+                value={askQuestion}
+                onChange={(e) => setAskQuestion(e.target.value)}
+                placeholder="Ask about score, wickets, extras, top scorer..."
+                aria-label="Ask the match question"
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={askLoading || !askQuestion.trim()}
+                className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {askLoading ? "..." : "Ask"}
+              </button>
+            </form>
+
+            {askError && (
+              <p role="alert" className="mt-3 rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
+                {askError}
+              </p>
+            )}
+
+            {askAnswer && (
+              <div
+                aria-live="polite"
+                className={`mt-4 rounded-xl border p-4 text-sm ${
+                  askAnswer.refused
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
+                }`}
+              >
+                {askAnswer.answer}
+              </div>
+            )}
           </section>
         )}
       </main>
