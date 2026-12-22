@@ -14,7 +14,14 @@ export function createPool(databaseUrl: string): Pool {
 }
 
 export async function applySchema(pool: Pool): Promise<void> {
-  const schemaPath = path.resolve(__dirname, "../../db/schema.sql");
+  const candidates = [
+    path.resolve(__dirname, "../../db/schema.sql"),
+    path.resolve(process.cwd(), "server/db/schema.sql"),
+  ];
+  const schemaPath = candidates.find((p) => fs.existsSync(p));
+  if (!schemaPath) {
+    throw new Error(`schema.sql not found. Checked: ${candidates.join(", ")}`);
+  }
   const sql = fs.readFileSync(schemaPath, "utf8");
   await pool.query(sql);
 }
