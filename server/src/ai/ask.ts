@@ -47,7 +47,7 @@ function classifyByKeywords(question: string): AskIntent {
     return "top_bowler";
   }
   if (/\b(run\s*rate|crr|scoring\s*rate)\b/.test(q)) return "run_rate";
-  if (/\b(four|six|boundar|fours|sixes)\b/.test(q)) return "boundaries";
+  if (/\b(fours?|sixes?|boundar(?:y|ies)?)\b/.test(q)) return "boundaries";
   if (/\b(extra|wide|no[- ]?ball|wides|noballs)\b/.test(q)) return "extras";
   if (/\b(last\s*ball|latest\s*ball|recent\s*ball|previous\s*ball)\b/.test(q)) return "last_ball";
   if (/\b(how\s*many\s*wickets|wickets\s*fallen|wickets\s*lost|outs?)\b/.test(q)) return "wickets";
