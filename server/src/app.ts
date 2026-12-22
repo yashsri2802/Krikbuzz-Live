@@ -4,19 +4,31 @@ import express from "express";
 import { createAuthRouter } from "./auth/routes";
 import { InMemoryUserStore } from "./auth/store";
 import { UserStore } from "./auth/types";
+import { createGroqModerator, LlmModeratorFn } from "./chat/moderation";
+import { createChatRouter } from "./chat/routes";
+import { ChatMessage, ChatStore, InMemoryChatStore } from "./chat/store";
+import { SlidingWindowRateLimiter } from "./chat/rateLimit";
 import { createMatchRouter } from "./match/routes";
 import { BallSimulator } from "./match/simulator";
 import { InMemoryMatchStore } from "./match/store";
 import { MatchStore } from "./match/types";
+import { createPredictionRouter } from "./predictions/routes";
+import { InMemoryPredictionStore } from "./predictions/store";
+import { PredictionStore } from "./predictions/types";
 
 export interface AppDependencies {
   userStore?: UserStore;
   matchStore?: MatchStore;
+  predictionStore?: PredictionStore;
+  chatStore?: ChatStore;
   simulator?: BallSimulator;
   jwtSecret?: string;
   jwtExpiresIn?: string;
   adminEmail?: string;
   clientDistPath?: string;
+  chatRateLimiter?: SlidingWindowRateLimiter;
+  llmModerator?: LlmModeratorFn | null;
+  onChatMessage?: (matchId: string, message: ChatMessage) => void;
 }
 
 export function createApp(deps: AppDependencies = {}) {
@@ -26,10 +38,16 @@ export function createApp(deps: AppDependencies = {}) {
 
   const userStore = deps.userStore ?? new InMemoryUserStore();
   const matchStore = deps.matchStore ?? new InMemoryMatchStore();
+  const predictionStore = deps.predictionStore ?? new InMemoryPredictionStore();
+  const chatStore = deps.chatStore ?? new InMemoryChatStore();
   const simulator = deps.simulator ?? new BallSimulator(matchStore);
   const jwtSecret = deps.jwtSecret ?? process.env.JWT_SECRET ?? "dev-insecure-secret-change-me";
   const jwtExpiresIn = deps.jwtExpiresIn ?? process.env.JWT_EXPIRES_IN ?? "7d";
   const adminEmail = deps.adminEmail ?? process.env.ADMIN_EMAIL;
+  const llmModerator =
+    deps.llmModerator !== undefined
+      ? deps.llmModerator
+      : createGroqModerator(process.env.GROQ_API_KEY);
 
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
@@ -51,6 +69,27 @@ export function createApp(deps: AppDependencies = {}) {
       matchStore,
       simulator,
       jwtSecret,
+    })
+  );
+
+  app.use(
+    "/api/matches",
+    createPredictionRouter({
+      matchStore,
+      predictionStore,
+      jwtSecret,
+    })
+  );
+
+  app.use(
+    "/api/matches",
+    createChatRouter({
+      matchStore,
+      chatStore,
+      jwtSecret,
+      rateLimiter: deps.chatRateLimiter,
+      llmModerator,
+      onMessage: deps.onChatMessage,
     })
   );
 
