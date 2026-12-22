@@ -1,6 +1,9 @@
 import fs from "fs";
 import path from "path";
 import express from "express";
+import { createAiRouter } from "./ai/routes";
+import { HybridLlmClient, LlmClient } from "./ai/llm";
+import { InningsSummary } from "./ai/summary";
 import { createAuthRouter } from "./auth/routes";
 import { InMemoryUserStore } from "./auth/store";
 import { UserStore } from "./auth/types";
@@ -28,6 +31,8 @@ export interface AppDependencies {
   clientDistPath?: string;
   chatRateLimiter?: SlidingWindowRateLimiter;
   llmModerator?: LlmModeratorFn | null;
+  llmClient?: LlmClient | null;
+  getLatestSummary?: (matchId: string) => InningsSummary | null;
   onChatMessage?: (matchId: string, message: ChatMessage) => void;
 }
 
@@ -48,6 +53,8 @@ export function createApp(deps: AppDependencies = {}) {
     deps.llmModerator !== undefined
       ? deps.llmModerator
       : createGroqModerator(process.env.GROQ_API_KEY);
+  const llmClient =
+    deps.llmClient !== undefined ? deps.llmClient : new HybridLlmClient();
 
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
@@ -90,6 +97,15 @@ export function createApp(deps: AppDependencies = {}) {
       rateLimiter: deps.chatRateLimiter,
       llmModerator,
       onMessage: deps.onChatMessage,
+    })
+  );
+
+  app.use(
+    "/api/matches",
+    createAiRouter({
+      matchStore,
+      llm: llmClient,
+      getLatestSummary: deps.getLatestSummary,
     })
   );
 

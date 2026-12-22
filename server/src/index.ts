@@ -1,5 +1,8 @@
 import http from "http";
 import { createApp } from "./app";
+import { BatchedCommentaryWorker } from "./ai/commentary";
+import { HybridLlmClient } from "./ai/llm";
+import { generateInningsSummary, InningsSummary } from "./ai/summary";
 import { InMemoryUserStore, PgUserStore } from "./auth/store";
 import { UserStore } from "./auth/types";
 import { ChatStore, InMemoryChatStore, PgChatStore } from "./chat/store";
@@ -38,8 +41,20 @@ async function start() {
   }
 
   let wsHub: MatchWsHub | null = null;
+  const llmClient = new HybridLlmClient();
+  const latestSummaries = new Map<string, InningsSummary>();
+
+  const commentaryWorker = new BatchedCommentaryWorker(llmClient, (update) => {
+    wsHub?.broadcastEvent(update.matchId, {
+      type: "commentary",
+      seq: update.seq,
+      commentary: update.commentary,
+    });
+  });
+
   const simulator = new BallSimulator(matchStore, {
     onBall: (ball, match) => {
+      commentaryWorker.enqueue(ball);
       matchStore
         .getCycleBalls(match.id, match.currentCycle)
         .then((cycleBalls) => {
@@ -63,6 +78,27 @@ async function start() {
           console.error("Over scoring error:", err);
         });
     },
+    onInningsComplete: (matchId, cycle, innings) => {
+      Promise.all([matchStore.getMatch(matchId), matchStore.getCycleBalls(matchId, cycle)])
+        .then(async ([match, cycleBalls]) => {
+          if (!match) return;
+          const teamName = innings === 1 ? match.teamA : match.teamB;
+          const inningsBalls = cycleBalls.filter((b) => b.innings === innings);
+          const summary = await generateInningsSummary(
+            matchId,
+            cycle,
+            innings,
+            teamName,
+            inningsBalls,
+            llmClient
+          );
+          latestSummaries.set(matchId, summary);
+          wsHub?.broadcastEvent(matchId, { type: "summary", summary });
+        })
+        .catch((err) => {
+          console.error("Innings summary error:", err);
+        });
+    },
   });
 
   const app = createApp({
@@ -74,6 +110,8 @@ async function start() {
     jwtSecret: config.jwtSecret,
     jwtExpiresIn: config.jwtExpiresIn,
     adminEmail: config.adminEmail,
+    llmClient,
+    getLatestSummary: (matchId) => latestSummaries.get(matchId) ?? null,
     onChatMessage: (matchId, message) => {
       wsHub?.broadcastEvent(matchId, { type: "chat", message });
     },
@@ -89,6 +127,7 @@ async function start() {
 
   const shutdown = () => {
     simulator.stopAll();
+    commentaryWorker.stop();
     server.close(() => process.exit(0));
   };
   process.on("SIGTERM", shutdown);
