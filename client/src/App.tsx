@@ -256,9 +256,9 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setAuthError(data.error ?? "Authentication failed");
+        setAuthError(data.error ?? `Authentication failed (${res.status})`);
         return;
       }
       localStorage.setItem("krikbuzz_token", data.token);
@@ -304,9 +304,15 @@ export default function App() {
           bucket: predBucket,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        handleLogout();
+        setShowAuth(true);
+        setPredStatus({ kind: "err", text: "Session expired. Please sign in again." });
+        return;
+      }
       if (!res.ok) {
-        setPredStatus({ kind: "err", text: data.error ?? "Could not save prediction" });
+        setPredStatus({ kind: "err", text: data.error ?? `Request failed (${res.status})` });
         return;
       }
       setPredStatus({
@@ -340,9 +346,15 @@ export default function App() {
         },
         body: JSON.stringify({ text: chatInput.trim() }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        handleLogout();
+        setShowAuth(true);
+        setChatError("Session expired. Please sign in again.");
+        return;
+      }
       if (!res.ok) {
-        setChatError(data.error ?? "Could not send message");
+        setChatError(data.error ?? `Request failed (${res.status})`);
         return;
       }
       setChatInput("");
