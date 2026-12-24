@@ -20,9 +20,17 @@ export interface WsBallMessage {
   scoreboard?: Scoreboard;
 }
 
+interface CachedBallFrame {
+  seq: number;
+  payload: string;
+}
+
+const MAX_RECENT_FRAMES = 120;
+
 export class MatchWsHub {
   private readonly wss: WebSocketServer;
   private readonly rooms = new Map<string, Set<ClientState>>();
+  private readonly recentBalls = new Map<string, CachedBallFrame[]>();
   private redisAdapter: RedisWsAdapter | null = null;
 
   constructor(
@@ -53,6 +61,30 @@ export class MatchWsHub {
       }
     });
     this.redisAdapter = adapter;
+  }
+
+  private getCachedReplay(matchId: string, sinceSeq: number): CachedBallFrame[] | null {
+    const cache = this.recentBalls.get(matchId);
+    if (!cache || cache.length === 0) return null;
+    const oldest = cache[0].seq;
+    // Cache covers all balls after sinceSeq without needing a DB query
+    if (sinceSeq >= oldest - 1) {
+      return cache.filter((frame) => frame.seq > sinceSeq);
+    }
+    return null;
+  }
+
+  private recordCachedFrame(matchId: string, seq: number, payload: string): void {
+    let cache = this.recentBalls.get(matchId);
+    if (!cache) {
+      cache = [];
+      this.recentBalls.set(matchId, cache);
+    }
+    if (cache.length > 0 && cache[cache.length - 1].seq >= seq) return;
+    cache.push({ seq, payload });
+    if (cache.length > MAX_RECENT_FRAMES) {
+      cache.shift();
+    }
   }
 
   private async handleConnection(ws: WebSocket, req: http.IncomingMessage): Promise<void> {
@@ -95,7 +127,21 @@ export class MatchWsHub {
       // handled on close
     });
 
-    // Replay missed balls before enabling live sends (no gap, no duplicates)
+    // Fast path: replay from pre-serialized in-memory ring buffer (zero DB query, zero JSON.stringify)
+    const cachedReplay = this.getCachedReplay(matchId, sinceSeq);
+    if (cachedReplay !== null) {
+      for (const frame of cachedReplay) {
+        if (frame.seq <= client.lastSentSeq) continue;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(frame.payload);
+          client.lastSentSeq = frame.seq;
+        }
+      }
+      client.ready = true;
+      return;
+    }
+
+    // Fallback: replay missed balls from DB before enabling live sends (no gap, no duplicates)
     const missed = await this.matchStore.getBallsSince(matchId, sinceSeq);
     for (const ball of missed) {
       if (ball.seq <= client.lastSentSeq) continue;
@@ -121,13 +167,13 @@ export class MatchWsHub {
 
   broadcastBall(matchId: string, ball: BallRecord, scoreboard?: Scoreboard): void {
     this.deliverBallLocal(matchId, ball, scoreboard);
-    void this.redisAdapter?.publish(matchId, { type: "ball", seq: ball.seq, ball, scoreboard });
+    if (this.redisAdapter) {
+      void this.redisAdapter.publish(matchId, { type: "ball", seq: ball.seq, ball, scoreboard });
+    }
   }
 
   private deliverBallLocal(matchId: string, ball: BallRecord, scoreboard?: Scoreboard): void {
-    const room = this.rooms.get(matchId);
-    if (!room || room.size === 0) return;
-
+    // Stringify once per ball, reuse across every client and the in-memory replay buffer
     const msg: WsBallMessage = {
       type: "ball",
       seq: ball.seq,
@@ -135,6 +181,10 @@ export class MatchWsHub {
       scoreboard,
     };
     const payload = JSON.stringify(msg);
+    this.recordCachedFrame(matchId, ball.seq, payload);
+
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return;
 
     for (const client of room) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
@@ -152,7 +202,9 @@ export class MatchWsHub {
 
   broadcastEvent(matchId: string, event: Record<string, unknown>): void {
     this.deliverEventLocal(matchId, event);
-    void this.redisAdapter?.publish(matchId, event);
+    if (this.redisAdapter) {
+      void this.redisAdapter.publish(matchId, event);
+    }
   }
 
   private deliverEventLocal(matchId: string, event: Record<string, unknown>): void {
