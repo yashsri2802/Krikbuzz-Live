@@ -120,6 +120,15 @@ async function start() {
   const server = http.createServer(app);
   wsHub = new MatchWsHub(server, matchStore, "/ws");
 
+  if (process.env.REDIS_URL) {
+    try {
+      await wsHub.attachRedis(process.env.REDIS_URL);
+      console.log("Attached Redis pub/sub adapter to WebSocket hub");
+    } catch (err) {
+      console.error("Failed to connect Redis adapter, running single-instance:", err);
+    }
+  }
+
   server.listen(config.port, () => {
     console.log(`Krikbuzz Live listening on ${config.port}`);
     simulator.startLoop("demo", 2500);

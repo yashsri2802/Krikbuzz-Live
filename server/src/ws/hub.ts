@@ -2,6 +2,7 @@ import http from "http";
 import { URL } from "url";
 import { WebSocket, WebSocketServer } from "ws";
 import { BallRecord, MatchStore, Scoreboard } from "../match/types";
+import { RedisWsAdapter } from "./redisAdapter";
 
 interface ClientState {
   ws: WebSocket;
@@ -22,6 +23,7 @@ export interface WsBallMessage {
 export class MatchWsHub {
   private readonly wss: WebSocketServer;
   private readonly rooms = new Map<string, Set<ClientState>>();
+  private redisAdapter: RedisWsAdapter | null = null;
 
   constructor(
     server: http.Server,
@@ -35,6 +37,22 @@ export class MatchWsHub {
         ws.close(1011, "Internal error");
       });
     });
+  }
+
+  async attachRedis(redisUrl: string): Promise<void> {
+    const adapter = new RedisWsAdapter(redisUrl);
+    await adapter.connect((matchId, payload) => {
+      if (payload.type === "ball" && payload.ball) {
+        this.deliverBallLocal(
+          matchId,
+          payload.ball as BallRecord,
+          payload.scoreboard as Scoreboard | undefined
+        );
+      } else {
+        this.deliverEventLocal(matchId, payload);
+      }
+    });
+    this.redisAdapter = adapter;
   }
 
   private async handleConnection(ws: WebSocket, req: http.IncomingMessage): Promise<void> {
@@ -102,6 +120,11 @@ export class MatchWsHub {
   }
 
   broadcastBall(matchId: string, ball: BallRecord, scoreboard?: Scoreboard): void {
+    this.deliverBallLocal(matchId, ball, scoreboard);
+    void this.redisAdapter?.publish(matchId, { type: "ball", seq: ball.seq, ball, scoreboard });
+  }
+
+  private deliverBallLocal(matchId: string, ball: BallRecord, scoreboard?: Scoreboard): void {
     const room = this.rooms.get(matchId);
     if (!room || room.size === 0) return;
 
@@ -128,6 +151,11 @@ export class MatchWsHub {
   }
 
   broadcastEvent(matchId: string, event: Record<string, unknown>): void {
+    this.deliverEventLocal(matchId, event);
+    void this.redisAdapter?.publish(matchId, event);
+  }
+
+  private deliverEventLocal(matchId: string, event: Record<string, unknown>): void {
     const room = this.rooms.get(matchId);
     if (!room || room.size === 0) return;
     const payload = JSON.stringify(event);
@@ -147,7 +175,12 @@ export class MatchWsHub {
 
   close(): Promise<void> {
     return new Promise((resolve) => {
-      this.wss.close(() => resolve());
+      const cleanup = () => this.wss.close(() => resolve());
+      if (this.redisAdapter) {
+        this.redisAdapter.close().finally(cleanup);
+      } else {
+        cleanup();
+      }
     });
   }
 }
