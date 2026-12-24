@@ -8,10 +8,15 @@ interface ClientState {
   ws: WebSocket;
   matchId: string;
   ready: boolean;
+  isAlive: boolean;
   lastSentSeq: number;
   buffer: string[];
   bufferSeqs: number[];
 }
+
+const MAX_BUFFERED_BYTES = 1_048_576; // 1 MB backpressure limit
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_CLIENT_BUFFER_ITEMS = 200;
 
 export interface WsBallMessage {
   type: "ball";
@@ -32,6 +37,7 @@ export class MatchWsHub {
   private readonly rooms = new Map<string, Set<ClientState>>();
   private readonly recentBalls = new Map<string, CachedBallFrame[]>();
   private redisAdapter: RedisWsAdapter | null = null;
+  private readonly heartbeatTimer: NodeJS.Timeout;
 
   constructor(
     server: http.Server,
@@ -45,6 +51,49 @@ export class MatchWsHub {
         ws.close(1011, "Internal error");
       });
     });
+
+    this.heartbeatTimer = setInterval(() => {
+      try {
+        for (const room of this.rooms.values()) {
+          for (const client of Array.from(room)) {
+            if (!client.isAlive || client.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+              this.dropClient(client);
+              continue;
+            }
+            client.isAlive = false;
+            try {
+              if (client.ws.readyState === WebSocket.OPEN) {
+                client.ws.ping();
+              }
+            } catch {
+              this.dropClient(client);
+            }
+          }
+        }
+      } catch (err) {
+        console.error("WS heartbeat error:", err);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private removeClient(client: ClientState): void {
+    client.buffer = [];
+    client.bufferSeqs = [];
+    const r = this.rooms.get(client.matchId);
+    if (r) {
+      r.delete(client);
+      if (r.size === 0) this.rooms.delete(client.matchId);
+    }
+  }
+
+  private dropClient(client: ClientState): void {
+    this.removeClient(client);
+    try {
+      client.ws.terminate();
+    } catch {
+      // ignore already-closed socket
+    }
   }
 
   async attachRedis(redisUrl: string): Promise<void> {
@@ -104,6 +153,7 @@ export class MatchWsHub {
       ws,
       matchId,
       ready: !hasSince,
+      isAlive: true,
       lastSentSeq: sinceSeq,
       buffer: [],
       bufferSeqs: [],
@@ -116,16 +166,16 @@ export class MatchWsHub {
     }
     room.add(client);
 
+    ws.on("pong", () => {
+      client.isAlive = true;
+    });
+
     ws.on("close", () => {
-      const r = this.rooms.get(matchId);
-      if (r) {
-        r.delete(client);
-        if (r.size === 0) this.rooms.delete(matchId);
-      }
+      this.removeClient(client);
     });
 
     ws.on("error", () => {
-      // handled on close
+      this.dropClient(client);
     });
 
     // Without "since": live-only from this moment forward (no replay)
@@ -194,14 +244,26 @@ export class MatchWsHub {
 
     for (const client of room) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
+      if (client.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+        this.dropClient(client);
+        continue;
+      }
       if (!client.ready) {
+        if (client.buffer.length >= MAX_CLIENT_BUFFER_ITEMS) {
+          this.dropClient(client);
+          continue;
+        }
         client.buffer.push(payload);
         client.bufferSeqs.push(ball.seq);
         continue;
       }
       if (ball.seq > client.lastSentSeq) {
-        client.ws.send(payload);
-        client.lastSentSeq = ball.seq;
+        try {
+          client.ws.send(payload);
+          client.lastSentSeq = ball.seq;
+        } catch {
+          this.dropClient(client);
+        }
       }
     }
   }
@@ -218,8 +280,15 @@ export class MatchWsHub {
     if (!room || room.size === 0) return;
     const payload = JSON.stringify(event);
     for (const client of room) {
-      if (client.ws.readyState === WebSocket.OPEN) {
+      if (client.ws.readyState !== WebSocket.OPEN) continue;
+      if (client.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+        this.dropClient(client);
+        continue;
+      }
+      try {
         client.ws.send(payload);
+      } catch {
+        this.dropClient(client);
       }
     }
   }
@@ -232,6 +301,7 @@ export class MatchWsHub {
   }
 
   close(): Promise<void> {
+    clearInterval(this.heartbeatTimer);
     return new Promise((resolve) => {
       const cleanup = () => this.wss.close(() => resolve());
       if (this.redisAdapter) {
