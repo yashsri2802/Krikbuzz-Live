@@ -290,10 +290,25 @@ export class PgMatchStore implements MatchStore {
     const match = await this.getMatch(matchId);
     if (!match) return 0;
     const minCycleToKeep = match.currentCycle - keepLatestCycles + 1;
-    const result = await this.pool.query(
-      `DELETE FROM balls WHERE match_id = $1 AND cycle < $2`,
-      [matchId, minCycleToKeep]
-    );
-    return result.rowCount ?? 0;
+    const batchSize = 200;
+    let totalDeleted = 0;
+
+    // Delete old demo cycle rows in small batches to avoid long Postgres locks
+    while (true) {
+      const result = await this.pool.query(
+        `DELETE FROM balls
+         WHERE id IN (
+           SELECT id FROM balls
+           WHERE match_id = $1 AND cycle < $2
+           LIMIT $3
+         )`,
+        [matchId, minCycleToKeep, batchSize]
+      );
+      const count = result.rowCount ?? 0;
+      totalDeleted += count;
+      if (count < batchSize) break;
+    }
+
+    return totalDeleted;
   }
 }
