@@ -202,60 +202,73 @@ export class PgMatchStore implements MatchStore {
     matchId: string,
     input: NewBallInput
   ): Promise<{ ball: BallRecord; match: MatchState }> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const matchResult = await client.query(
-        `UPDATE matches
-         SET next_seq = next_seq + 1, updated_at = NOW()
-         WHERE id = $1
-         RETURNING id, title, team_a, team_b, overs_per_innings, current_cycle, current_innings, status, next_seq, updated_at`,
-        [matchId]
-      );
-      if (matchResult.rows.length === 0) {
-        throw new Error(`MATCH_NOT_FOUND:${matchId}`);
-      }
-      const match = mapMatchRow(matchResult.rows[0]);
-      const seq = match.nextSeq - 1;
-      const totalRuns = input.runsBatter + input.extras;
+    const maxAttempts = 2;
+    let lastError: unknown;
 
-      const ballResult = await client.query(
-        `INSERT INTO balls (
-           match_id, cycle, seq, innings, over_num, ball_in_over, is_legal,
-           runs_batter, extras, total_runs, extra_type, is_wicket, wicket_type,
-           batter, bowler, commentary
-         )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-         RETURNING match_id, cycle, seq, innings, over_num, ball_in_over, is_legal,
-                   runs_batter, extras, total_runs, extra_type, is_wicket, wicket_type,
-                   batter, bowler, commentary, created_at`,
-        [
-          matchId,
-          match.currentCycle,
-          seq,
-          input.innings,
-          input.overNum,
-          input.ballInOver,
-          input.isLegal,
-          input.runsBatter,
-          input.extras,
-          totalRuns,
-          input.extraType,
-          input.isWicket,
-          input.wicketType,
-          input.batter,
-          input.bowler,
-          input.commentary ?? null,
-        ]
-      );
-      await client.query("COMMIT");
-      return { ball: mapBallRow(ballResult.rows[0]), match };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN");
+        const matchResult = await client.query(
+          `UPDATE matches
+           SET next_seq = next_seq + 1, updated_at = NOW()
+           WHERE id = $1
+           RETURNING id, title, team_a, team_b, overs_per_innings, current_cycle, current_innings, status, next_seq, updated_at`,
+          [matchId]
+        );
+        if (matchResult.rows.length === 0) {
+          throw new Error(`MATCH_NOT_FOUND:${matchId}`);
+        }
+        const match = mapMatchRow(matchResult.rows[0]);
+        const seq = match.nextSeq - 1;
+        const totalRuns = input.runsBatter + input.extras;
+
+        const ballResult = await client.query(
+          `INSERT INTO balls (
+             match_id, cycle, seq, innings, over_num, ball_in_over, is_legal,
+             runs_batter, extras, total_runs, extra_type, is_wicket, wicket_type,
+             batter, bowler, commentary
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+           RETURNING match_id, cycle, seq, innings, over_num, ball_in_over, is_legal,
+                     runs_batter, extras, total_runs, extra_type, is_wicket, wicket_type,
+                     batter, bowler, commentary, created_at`,
+          [
+            matchId,
+            match.currentCycle,
+            seq,
+            input.innings,
+            input.overNum,
+            input.ballInOver,
+            input.isLegal,
+            input.runsBatter,
+            input.extras,
+            totalRuns,
+            input.extraType,
+            input.isWicket,
+            input.wicketType,
+            input.batter,
+            input.bowler,
+            input.commentary ?? null,
+          ]
+        );
+        await client.query("COMMIT");
+        return { ball: mapBallRow(ballResult.rows[0]), match };
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        lastError = err;
+        if (err instanceof Error && err.message.startsWith("MATCH_NOT_FOUND:")) {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+      } finally {
+        client.release();
+      }
     }
+
+    throw lastError;
   }
 
   async advanceMatchState(

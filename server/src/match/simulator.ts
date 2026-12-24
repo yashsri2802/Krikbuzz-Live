@@ -36,6 +36,9 @@ function defaultCommentary(ball: {
 
 export class BallSimulator {
   private timers = new Map<string, NodeJS.Timeout>();
+  private watchdogs = new Map<string, NodeJS.Timeout>();
+  private inFlight = new Set<string>();
+  private lastBallAt = new Map<string, number>();
   private rngIndex = 0;
 
   constructor(
@@ -111,7 +114,12 @@ export class BallSimulator {
     const scoreboard = computeScoreboard(updatedMatch, updatedCycleBalls);
 
     // Publish the ball immediately after persistence — no extra DB queries or AI awaits
-    this.events.onBall?.(ball, updatedMatch, scoreboard);
+    this.lastBallAt.set(matchId, Date.now());
+    try {
+      this.events.onBall?.(ball, updatedMatch, scoreboard);
+    } catch (err) {
+      console.error(`onBall listener error for ${matchId}:`, err);
+    }
 
     const target =
       updatedMatch.currentInnings === 2
@@ -149,12 +157,38 @@ export class BallSimulator {
 
   startLoop(matchId: string, intervalMs = 2500): void {
     if (this.timers.has(matchId)) return;
-    const timer = setInterval(() => {
-      this.simulateNextBall(matchId).catch((err) => {
-        console.error(`Simulator tick error for ${matchId}:`, err);
-      });
-    }, intervalMs);
+    this.lastBallAt.set(matchId, Date.now());
+
+    const runTick = () => {
+      if (this.inFlight.has(matchId)) return;
+      this.inFlight.add(matchId);
+      this.simulateNextBall(matchId)
+        .catch((err) => {
+          console.error(`Simulator tick skipped for ${matchId}:`, err);
+        })
+        .finally(() => {
+          this.inFlight.delete(matchId);
+        });
+    };
+
+    const timer = setInterval(runTick, intervalMs);
     this.timers.set(matchId, timer);
+
+    // Watchdog restarts the loop if no ball succeeded for 15 seconds
+    const watchdog = setInterval(() => {
+      try {
+        const last = this.lastBallAt.get(matchId) ?? 0;
+        if (Date.now() - last > 15_000) {
+          console.warn(`Simulator watchdog restarting stalled loop for ${matchId}`);
+          this.inFlight.delete(matchId);
+          this.stopLoop(matchId);
+          this.startLoop(matchId, intervalMs);
+        }
+      } catch (err) {
+        console.error(`Simulator watchdog error for ${matchId}:`, err);
+      }
+    }, 5000);
+    this.watchdogs.set(matchId, watchdog);
   }
 
   stopLoop(matchId: string): void {
@@ -163,6 +197,12 @@ export class BallSimulator {
       clearInterval(timer);
       this.timers.delete(matchId);
     }
+    const watchdog = this.watchdogs.get(matchId);
+    if (watchdog) {
+      clearInterval(watchdog);
+      this.watchdogs.delete(matchId);
+    }
+    this.inFlight.delete(matchId);
   }
 
   stopAll(): void {
@@ -170,5 +210,10 @@ export class BallSimulator {
       clearInterval(timer);
     }
     this.timers.clear();
+    for (const watchdog of this.watchdogs.values()) {
+      clearInterval(watchdog);
+    }
+    this.watchdogs.clear();
+    this.inFlight.clear();
   }
 }

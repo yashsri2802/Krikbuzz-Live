@@ -135,6 +135,14 @@ async function start() {
   process.on("SIGINT", shutdown);
 }
 
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught exception:", err);
+});
+
 start().catch((err) => {
   console.error("Failed to start server:", err);
   process.exit(1);
