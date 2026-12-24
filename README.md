@@ -35,6 +35,14 @@ Real-time cricket match centre built with **Node.js + TypeScript**, **Express**,
 | `GET` | `/api/matches/:id/summary` | Public | Latest innings summary + 3 highlights |
 | `POST` | `/api/matches/:id/simulate` | Admin | Manually advances demo match by `count` (1–30) balls |
 
+## Reliability
+- **WebSocket replay vs live-only**: Connecting without `since` streams live balls only. Connecting with `since=<seq>` replays missed balls in order from a pre-serialized 120-ball ring buffer (DB fallback if older), then flushes buffered live balls without duplicates.
+- **Heartbeat & backpressure**: 30s ping/pong terminates dead sockets; slow consumers with `bufferedAmount > 1 MB` or excessive replay buffers are dropped and cleaned up on `close`/`error`.
+- **Simulator watchdog & DB resilience**: Global `unhandledRejection`/`uncaughtException` handlers, Postgres pool timeouts (`5s` connect, `10s` statement) with background error handler, 1 transient retry on ball writes, non-overlapping simulator ticks that skip failures without resetting `seq`, and a watchdog that restarts the loop if idle for 15s.
+- **Bounded memory & batch pruning**: Rate-limit map (5,000 keys max with expiry), replay buffer (120 frames/match), commentary queue (25 items), LLM cache (500 entries, 10m TTL), and old demo cycles pruned in 200-row batches.
+- **LLM fault isolation**: 5s timeout, 1 retry, 60s circuit breaker after 3 failures, Groq → Gemini fallback, template fallbacks for commentary and Ask, Hinglish + English local moderation wordlist. Missing LLM keys never crash startup.
+- **Safe API errors & health**: `/api/health` never touches Postgres; Express returns clean JSON errors without stack traces.
+
 ## Walkthrough Notes
 1. **How a reconnecting fan gets missed balls without gaps or duplicates**:
    The client tracks `lastSeqRef` and reconnects to `/ws?matchId=demo&since=<lastSeq>`. The server (`server/src/ws/hub.ts`) keeps `client.ready = false` while streaming all stored balls with `seq > since` in ascending order. Any live balls broadcast during replay are pushed into a per-client buffer. Once replay finishes, the server flushes only buffered balls with `seq > client.lastSentSeq` and flips `client.ready = true`.
