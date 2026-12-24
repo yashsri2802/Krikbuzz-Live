@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import { createAiRouter } from "./ai/routes";
 import { HybridLlmClient, LlmClient } from "./ai/llm";
 import { InningsSummary } from "./ai/summary";
@@ -120,6 +120,25 @@ export function createApp(deps: AppDependencies = {}) {
       res.sendFile(path.join(clientDist, "index.html"));
     });
   }
+
+  // JSON error handler — never leak stack traces to clients
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      typeof err === "object" &&
+      err !== null &&
+      "status" in err &&
+      typeof (err as { status?: unknown }).status === "number"
+        ? (err as { status: number }).status
+        : 500;
+    if (status === 400) {
+      res.status(400).json({ error: "Invalid JSON request body" });
+      return;
+    }
+    console.error("Unhandled HTTP error:", err instanceof Error ? err.message : err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: "Internal server error",
+    });
+  });
 
   return app;
 }
