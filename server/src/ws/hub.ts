@@ -92,9 +92,10 @@ export class MatchWsHub {
     const parsed = new URL(req.url ?? "/ws", baseUrl);
     const matchId = parsed.searchParams.get("matchId") ?? "demo";
     const rawSince = parsed.searchParams.get("since");
-    const sinceSeq = rawSince !== null && rawSince !== "" ? Math.max(0, Math.floor(Number(rawSince))) : 0;
+    const hasSince = rawSince !== null && rawSince !== "";
+    const sinceSeq = hasSince ? Math.floor(Number(rawSince)) : 0;
 
-    if (!Number.isFinite(sinceSeq)) {
+    if (hasSince && (!Number.isFinite(sinceSeq) || sinceSeq < 0)) {
       ws.close(1008, "Invalid since parameter");
       return;
     }
@@ -102,7 +103,7 @@ export class MatchWsHub {
     const client: ClientState = {
       ws,
       matchId,
-      ready: false,
+      ready: !hasSince,
       lastSentSeq: sinceSeq,
       buffer: [],
       bufferSeqs: [],
@@ -126,6 +127,11 @@ export class MatchWsHub {
     ws.on("error", () => {
       // handled on close
     });
+
+    // Without "since": live-only from this moment forward (no replay)
+    if (!hasSince) {
+      return;
+    }
 
     // Fast path: replay from pre-serialized in-memory ring buffer (zero DB query, zero JSON.stringify)
     const cachedReplay = this.getCachedReplay(matchId, sinceSeq);
