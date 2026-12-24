@@ -146,9 +146,108 @@ export default function App() {
   const [askAnswer, setAskAnswer] = useState<{ answer: string; refused: boolean } | null>(null);
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
+  const [alertsEnabled, setAlertsEnabled] = useState(false);
 
   const lastSeqRef = useRef(0);
   const seenSeqsRef = useRef<Set<number>>(new Set());
+  const alertsEnabledRef = useRef(false);
+  const matchRef = useRef<MatchSummary | null>(null);
+
+  useEffect(() => {
+    alertsEnabledRef.current = alertsEnabled;
+  }, [alertsEnabled]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  function notifyWicket(ball: BallRecord) {
+    if (!alertsEnabledRef.current || !("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+    const body = `${ball.batter} is out (${ball.wicketType ?? "wicket"}) off ${ball.bowler}!`;
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => reg.showNotification("WICKET! — Krikbuzz Live", { body, icon: "/icon.svg" }))
+        .catch(() => new Notification("WICKET! — Krikbuzz Live", { body }));
+    } else {
+      new Notification("WICKET! — Krikbuzz Live", { body });
+    }
+  }
+
+  async function toggleWicketAlerts() {
+    if (!("Notification" in window)) {
+      setLoadError("Browser notifications are not supported on this device.");
+      return;
+    }
+    if (alertsEnabled) {
+      setAlertsEnabled(false);
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm === "granted") {
+      setAlertsEnabled(true);
+    } else {
+      setLoadError("Notification permission was denied.");
+    }
+  }
+
+  function startVoiceAsk() {
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+    };
+    const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setAskError("Voice input is not supported in this browser. Try Chrome or Edge.");
+      return;
+    }
+    setAskError(null);
+    const recognition = new SpeechRec();
+    recognition.lang = "en-IN";
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    setIsListening(true);
+    recognition.onresult = (event) => {
+      const transcript = event.results[0]?.[0]?.transcript ?? "";
+      if (transcript.trim()) {
+        setAskQuestion(transcript);
+        void submitAsk(transcript);
+      }
+    };
+    recognition.onerror = () => {
+      setIsListening(false);
+      setAskError("Could not capture voice input. Please try again.");
+    };
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+    recognition.start();
+  }
 
   function addBall(ball: BallRecord) {
     if (seenSeqsRef.current.has(ball.seq)) return;
@@ -169,8 +268,17 @@ export default function App() {
         const data = await res.json();
         const demo: MatchSummary | undefined = data.matches?.[0];
         if (!active || !demo) return;
+        matchRef.current = demo;
         setMatch(demo);
         setScoreboard(demo.scoreboard);
+        try {
+          localStorage.setItem(
+            "krikbuzz_offline_scoreboard",
+            JSON.stringify({ match: demo, scoreboard: demo.scoreboard })
+          );
+        } catch {
+          // ignore storage quota errors
+        }
 
         const activeOv =
           demo.scoreboard.currentInnings === 2
@@ -209,7 +317,22 @@ export default function App() {
 
         connectWs(demo.id);
       } catch {
-        if (active) setLoadError("Could not connect to match feed. Retrying...");
+        if (active) {
+          try {
+            const cached = localStorage.getItem("krikbuzz_offline_scoreboard");
+            if (cached) {
+              const parsed = JSON.parse(cached) as {
+                match?: MatchSummary;
+                scoreboard?: Scoreboard;
+              };
+              if (parsed.match) setMatch(parsed.match);
+              if (parsed.scoreboard) setScoreboard(parsed.scoreboard);
+            }
+          } catch {
+            // ignore corrupted cache
+          }
+          setLoadError("Offline mode — showing last saved scorecard.");
+        }
       }
     }
 
@@ -231,8 +354,19 @@ export default function App() {
           const msg = JSON.parse(event.data);
           if (msg.type === "ball" && msg.ball) {
             addBall(msg.ball);
+            if (msg.ball.isWicket) {
+              notifyWicket(msg.ball);
+            }
             if (msg.scoreboard) {
               setScoreboard(msg.scoreboard);
+              try {
+                localStorage.setItem(
+                  "krikbuzz_offline_scoreboard",
+                  JSON.stringify({ match: matchRef.current, scoreboard: msg.scoreboard })
+                );
+              } catch {
+                // ignore storage errors
+              }
             }
           } else if (msg.type === "chat" && msg.message) {
             setChatMessages((prev) =>
@@ -440,15 +574,36 @@ export default function App() {
             <p className="text-xs text-slate-400">{match?.title ?? "Loading match..."}</p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void toggleWicketAlerts()}
+              title={alertsEnabled ? "Disable wicket alerts" : "Enable wicket alerts"}
+              aria-pressed={alertsEnabled}
+              className={`rounded-lg border px-2 py-1 text-xs transition ${
+                alertsEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-300"
+                  : "border-slate-700 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              {alertsEnabled ? "Alerts ON" : "Alerts"}
+            </button>
             <span
               className={`rounded-full px-2.5 py-1 text-xs font-medium ${
-                wsStatus === "live"
-                  ? "bg-emerald-500/20 text-emerald-300"
-                  : "bg-amber-500/20 text-amber-300"
+                isOffline
+                  ? "bg-slate-700 text-slate-200"
+                  : wsStatus === "live"
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-amber-500/20 text-amber-300"
               }`}
               aria-live="polite"
             >
-              {wsStatus === "live" ? "LIVE" : wsStatus === "connecting" ? "Connecting..." : "Reconnecting..."}
+              {isOffline
+                ? "OFFLINE"
+                : wsStatus === "live"
+                  ? "LIVE"
+                  : wsStatus === "connecting"
+                    ? "Connecting..."
+                    : "Reconnecting..."}
             </span>
             {user ? (
               <button
@@ -933,6 +1088,20 @@ export default function App() {
                 aria-label="Ask the match question"
                 className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={startVoiceAsk}
+                disabled={isListening || askLoading}
+                aria-label="Ask using voice"
+                title="Voice question"
+                className={`rounded-lg border px-3 py-2 text-sm font-medium transition ${
+                  isListening
+                    ? "border-rose-500 bg-rose-500/20 text-rose-300"
+                    : "border-slate-700 bg-slate-950 text-slate-200 hover:border-emerald-500"
+                }`}
+              >
+                {isListening ? "Listening..." : "Mic"}
+              </button>
               <button
                 type="submit"
                 disabled={askLoading || !askQuestion.trim()}
