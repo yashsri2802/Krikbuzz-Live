@@ -8,7 +8,6 @@ import { UserStore } from "./auth/types";
 import { ChatStore, InMemoryChatStore, PgChatStore } from "./chat/store";
 import { loadConfig } from "./config";
 import { applySchema, createPool } from "./db/pool";
-import { computeScoreboard } from "./match/scoring";
 import { BallSimulator } from "./match/simulator";
 import { InMemoryMatchStore, PgMatchStore } from "./match/store";
 import { MatchStore } from "./match/types";
@@ -53,17 +52,10 @@ async function start() {
   });
 
   const simulator = new BallSimulator(matchStore, {
-    onBall: (ball, match) => {
+    onBall: (ball, match, scoreboard) => {
+      // Broadcast immediately with zero extra DB query; AI commentary runs asynchronously
+      wsHub?.broadcastBall(match.id, ball, scoreboard);
       commentaryWorker.enqueue(ball);
-      matchStore
-        .getCycleBalls(match.id, match.currentCycle)
-        .then((cycleBalls) => {
-          const scoreboard = computeScoreboard(match, cycleBalls);
-          wsHub?.broadcastBall(match.id, ball, scoreboard);
-        })
-        .catch(() => {
-          wsHub?.broadcastBall(match.id, ball);
-        });
     },
     onOverComplete: (matchId, cycle, innings, overNum) => {
       scoreCompletedOver(matchStore, predictionStore, matchId, cycle, innings, overNum)

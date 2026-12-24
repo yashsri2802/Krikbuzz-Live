@@ -1,5 +1,5 @@
-import { isInningsComplete } from "./scoring";
-import { BallRecord, ExtraType, MatchState, MatchStore, NewBallInput } from "./types";
+import { computeScoreboard, isInningsComplete } from "./scoring";
+import { BallRecord, ExtraType, MatchState, MatchStore, NewBallInput, Scoreboard } from "./types";
 
 const TEAM_A_BATTERS = ["R. Sharma", "S. Gill", "V. Kohli", "S. Yadav", "H. Pandya", "R. Jadeja"];
 const TEAM_B_BATTERS = ["T. Head", "M. Marsh", "S. Smith", "G. Maxwell", "M. Stoinis", "T. David"];
@@ -9,7 +9,7 @@ const TEAM_B_BOWLERS = ["M. Starc", "P. Cummins", "J. Hazlewood", "A. Zampa", "G
 const WICKET_TYPES = ["caught", "bowled", "lbw", "run out"];
 
 export interface SimulatorEvents {
-  onBall?: (ball: BallRecord, match: MatchState) => void;
+  onBall?: (ball: BallRecord, match: MatchState, scoreboard: Scoreboard) => void;
   onInningsComplete?: (matchId: string, cycle: number, innings: 1 | 2) => void;
   onOverComplete?: (matchId: string, cycle: number, innings: 1 | 2, overNum: number) => void;
 }
@@ -106,7 +106,12 @@ export class BallSimulator {
     };
 
     const { ball, match: updatedMatch } = await this.store.appendBall(matchId, input);
+    const updatedCycleBalls = [...cycleBalls, ball];
     const allInningsBalls = [...inningsBalls, ball];
+    const scoreboard = computeScoreboard(updatedMatch, updatedCycleBalls);
+
+    // Publish the ball immediately after persistence — no extra DB queries or AI awaits
+    this.events.onBall?.(ball, updatedMatch, scoreboard);
 
     const target =
       updatedMatch.currentInnings === 2
@@ -139,7 +144,6 @@ export class BallSimulator {
       this.events.onInningsComplete?.(matchId, finishedCycle, finishedInnings);
     }
 
-    this.events.onBall?.(ball, finalMatch);
     return { ball, match: finalMatch };
   }
 
