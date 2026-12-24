@@ -62,6 +62,17 @@ npm run build
 npm start
 ```
 
+See [`.env.example`](.env.example) for all environment variables (`PORT`, `NODE_ENV`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `DATABASE_URL`, `ADMIN_EMAIL`, `GROQ_API_KEY`, `GEMINI_API_KEY`, optional `REDIS_URL`).
+
+## Test Logins & Roles
+- **Fan account**: Sign up with any email via `/signup` or `POST /api/auth/signup` (`{ email, password, name }`). Client-supplied `role` values are ignored — new users are always assigned `fan`.
+- **Admin account**: Sign up with the exact email configured in the server's `ADMIN_EMAIL` environment variable. Only `admin` users can call `POST /api/matches/:id/simulate`.
+
+## Documentation & AI Usage Log
+- Architecture diagram, data model, and trade-offs: [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- AI contributions, issues caught, and fixes made during development: [`AI_LOG.md`](AI_LOG.md)
+- Original competition specification: [`SPEC.md`](SPEC.md)
+
 Verify & load test:
 ```bash
 npm run typecheck
